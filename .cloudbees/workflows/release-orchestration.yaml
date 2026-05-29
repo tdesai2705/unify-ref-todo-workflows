@@ -1,0 +1,167 @@
+apiVersion: automation.cloudbees.io/v1alpha1
+kind: workflow
+
+name: Release Orchestration
+
+on:
+  push:
+    branches:
+      - main
+
+env:
+  BACKEND_IMAGE: tejasdesai27/todo-backend
+  FRONTEND_IMAGE: tejasdesai27/todo-frontend
+  IMAGE_TAG: ${{ cloudbees.scm.sha }}
+
+jobs:
+  # Build stage - already handled by backend-build.yaml and frontend-build.yaml
+  # This workflow handles deployment orchestration
+
+  deploy-dev:
+    steps:
+      - name: Checkout code
+        uses: cloudbees-io/checkout@v1
+
+      - name: Configure kubectl
+        uses: cloudbees-io/configure-kubectl@v1
+        with:
+          kubeconfig: ${{ secrets.KUBECONFIG }}
+
+      - name: Deploy to Dev
+        uses: cloudbees-io/docker-run@v1
+        with:
+          image: bitnami/kubectl:latest
+          run: |
+            cd infrastructure
+            kubectl set image deployment/backend backend=${{ env.BACKEND_IMAGE }}:${{ env.IMAGE_TAG }} -n dev-todo-app
+            kubectl set image deployment/frontend frontend=${{ env.FRONTEND_IMAGE }}:${{ env.IMAGE_TAG }} -n dev-todo-app
+            kubectl rollout status deployment/backend -n dev-todo-app --timeout=300s
+            kubectl rollout status deployment/frontend -n dev-todo-app --timeout=300s
+
+      - name: Health check Dev
+        uses: cloudbees-io/docker-run@v1
+        with:
+          image: curlimages/curl:latest
+          run: |
+            curl -f https://dev-todo.cloudbees-unify.example.com/health
+
+      - name: Generate deployment evidence
+        uses: cloudbees-io/generate-evidence@v1
+        with:
+          environment: dev
+          deployment-time: ${{ cloudbees.timestamp }}
+          artifact-version: ${{ env.IMAGE_TAG }}
+
+  deploy-qa:
+    needs: deploy-dev
+    steps:
+      - name: Request QA Approval
+        uses: cloudbees-io/approval@v1
+        with:
+          approvers: qa-team
+          message: "Approve deployment to QA environment"
+          timeout: 24h
+
+      - name: Checkout code
+        uses: cloudbees-io/checkout@v1
+
+      - name: Configure kubectl
+        uses: cloudbees-io/configure-kubectl@v1
+        with:
+          kubeconfig: ${{ secrets.KUBECONFIG }}
+
+      - name: Deploy to QA
+        uses: cloudbees-io/docker-run@v1
+        with:
+          image: bitnami/kubectl:latest
+          run: |
+            cd infrastructure
+            kubectl set image deployment/backend backend=${{ env.BACKEND_IMAGE }}:${{ env.IMAGE_TAG }} -n qa-todo-app
+            kubectl set image deployment/frontend frontend=${{ env.FRONTEND_IMAGE }}:${{ env.IMAGE_TAG }} -n qa-todo-app
+            kubectl rollout status deployment/backend -n qa-todo-app --timeout=300s
+            kubectl rollout status deployment/frontend -n qa-todo-app --timeout=300s
+
+      - name: Run smoke tests
+        uses: cloudbees-io/docker-run@v1
+        with:
+          image: python:3.11
+          run: |
+            cd tests-integration
+            pip install -r requirements.txt
+            robot --include smoke \
+                  --variable BASE_URL:https://qa-todo.cloudbees-unify.example.com/api \
+                  --outputdir results \
+                  robot_tests/
+
+      - name: Generate deployment evidence
+        uses: cloudbees-io/generate-evidence@v1
+        with:
+          environment: qa
+          deployment-time: ${{ cloudbees.timestamp }}
+          artifact-version: ${{ env.IMAGE_TAG }}
+
+  deploy-prod:
+    needs: deploy-qa
+    steps:
+      - name: Request Production Approval
+        uses: cloudbees-io/approval@v1
+        with:
+          approvers: prod-approvers
+          message: "Approve deployment to PRODUCTION environment"
+          timeout: 72h
+          require-evidence: true
+
+      - name: Checkout code
+        uses: cloudbees-io/checkout@v1
+
+      - name: Configure kubectl
+        uses: cloudbees-io/configure-kubectl@v1
+        with:
+          kubeconfig: ${{ secrets.KUBECONFIG }}
+
+      - name: Deploy to Production
+        uses: cloudbees-io/docker-run@v1
+        with:
+          image: bitnami/kubectl:latest
+          run: |
+            cd infrastructure
+            kubectl set image deployment/backend backend=${{ env.BACKEND_IMAGE }}:${{ env.IMAGE_TAG }} -n prod-todo-app
+            kubectl set image deployment/frontend frontend=${{ env.FRONTEND_IMAGE }}:${{ env.IMAGE_TAG }} -n prod-todo-app
+            kubectl rollout status deployment/backend -n prod-todo-app --timeout=300s
+            kubectl rollout status deployment/frontend -n prod-todo-app --timeout=300s
+
+      - name: Health check Production
+        uses: cloudbees-io/docker-run@v1
+        with:
+          image: curlimages/curl:latest
+          run: |
+            curl -f https://todo.cloudbees-unify.example.com/health
+
+      - name: Run production smoke tests
+        uses: cloudbees-io/docker-run@v1
+        with:
+          image: python:3.11
+          run: |
+            cd tests-integration
+            pip install -r requirements.txt
+            robot --include smoke \
+                  --variable BASE_URL:https://todo.cloudbees-unify.example.com/api \
+                  --outputdir results \
+                  robot_tests/
+
+      - name: Generate deployment evidence
+        uses: cloudbees-io/generate-evidence@v1
+        with:
+          environment: production
+          deployment-time: ${{ cloudbees.timestamp }}
+          artifact-version: ${{ env.IMAGE_TAG }}
+
+      - name: Notify deployment complete
+        uses: cloudbees-io/slack-notify@v1
+        with:
+          webhook-url: ${{ secrets.SLACK_WEBHOOK }}
+          message: |
+            ✅ Production deployment complete!
+            Version: ${{ env.IMAGE_TAG }}
+            Environment: Production
+            URL: https://todo.cloudbees-unify.example.com

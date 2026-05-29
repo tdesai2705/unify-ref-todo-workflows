@@ -1,0 +1,65 @@
+apiVersion: automation.cloudbees.io/v1alpha1
+kind: workflow
+
+name: Feature Management Setup
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment'
+        required: true
+        type: choice
+        options:
+          - dev
+          - qa
+          - prod
+
+jobs:
+  configure-feature-flags:
+    steps:
+      - name: Checkout code
+        uses: cloudbees-io/checkout@v1
+
+      - name: Configure Cask credentials
+        uses: cloudbees-io/configure-cask-credentials@v1
+        with:
+          api-key: ${{ secrets.CASK_API_KEY }}
+          environment: ${{ inputs.environment }}
+
+      - name: Create feature flag - Due Date
+        uses: cloudbees-io/feature-flag@v1
+        with:
+          flag-name: due-date-feature
+          description: "Enable due date field in todo creation form"
+          type: boolean
+          default-value: false
+          environment: ${{ inputs.environment }}
+
+      - name: Create feature flag - Dark Mode
+        uses: cloudbees-io/feature-flag@v1
+        with:
+          flag-name: dark-mode
+          description: "Enable dark mode UI theme"
+          type: boolean
+          default-value: false
+          environment: ${{ inputs.environment }}
+
+      - name: Update frontend ConfigMap
+        uses: cloudbees-io/docker-run@v1
+        with:
+          image: bitnami/kubectl:latest
+          run: |
+            NAMESPACE="${{ inputs.environment }}-todo-app"
+            kubectl patch configmap frontend-config -n $NAMESPACE \
+              --type merge \
+              -p '{"data":{"CASK_API_KEY":"${{ secrets.CASK_API_KEY }}"}}'
+            kubectl rollout restart deployment/frontend -n $NAMESPACE
+
+      - name: Feature flags summary
+        run: |
+          echo "Feature flags configured for ${{ inputs.environment }}"
+          echo "- due-date-feature: OFF (toggle in Cask UI)"
+          echo "- dark-mode: OFF (toggle in Cask UI)"
+          echo ""
+          echo "Access Cask dashboard to manage flags"
